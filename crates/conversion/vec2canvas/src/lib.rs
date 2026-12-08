@@ -1349,4 +1349,54 @@ mod tests {
             "bottom descender overhang + stroke must be covered: {bbox:?}"
         );
     }
+
+    #[test]
+    fn glyph_stem_darkening_scales_by_em_px_tapers_at_high_zoom_and_filters_translucent_colors() {
+        // 12pt @ 2x Retina (effective 3.12 px/pt) with SimSun upem=256 => scale=0.14625, em_px=37.44 <= 48
+        let body_scale = 12.0_f32 * 3.12 / 256.0;
+        let body_ts = sk::Transform::from_scale(body_scale, -body_scale);
+        let body_width = compute_glyph_stem_darken_upm_width(body_ts, 256.0)
+            .expect("body glyph should receive stem darkening");
+        assert!((body_width * f64::from(body_scale) - 0.28).abs() < 1e-6);
+
+        // Synthetic italic skew preserves determinant and geometric scale
+        let italic_ts =
+            sk::Transform::from_row(body_scale, 0.0, -0.25 * body_scale, -body_scale, 0.0, 0.0);
+        let italic_width = compute_glyph_stem_darken_upm_width(italic_ts, 256.0)
+            .expect("skewed glyph should receive stem darkening");
+        assert!((italic_width - body_width).abs() < 1e-6);
+
+        // Mid-taper: 72 device px/em (halfway between 48 and 96) => 0.14 device px
+        let mid_scale = 72.0_f32 / 1000.0;
+        let mid_ts = sk::Transform::from_scale(mid_scale, -mid_scale);
+        let mid_width = compute_glyph_stem_darken_upm_width(mid_ts, 1000.0)
+            .expect("mid-taper glyph should receive half stem darkening");
+        assert!((mid_width * f64::from(mid_scale) - 0.14).abs() < 1e-6);
+
+        // High zoom / display size >= 96 device px/em => tapered to None
+        let large_scale = 96.0_f32 / 1000.0;
+        let large_ts = sk::Transform::from_scale(large_scale, -large_scale);
+        assert!(compute_glyph_stem_darken_upm_width(large_ts, 1000.0).is_none());
+
+        // Degenerate transform or upem => None
+        assert!(
+            compute_glyph_stem_darken_upm_width(sk::Transform::from_scale(0.0, 1.0), 1000.0)
+                .is_none()
+        );
+        assert!(compute_glyph_stem_darken_upm_width(body_ts, 0.0).is_none());
+
+        // Color opacity classification
+        assert!(is_opaque_solid_color("#000000"));
+        assert!(is_opaque_solid_color("#000"));
+        assert!(is_opaque_solid_color("#112233ff"));
+        assert!(is_opaque_solid_color("#123f"));
+        assert!(is_opaque_solid_color("rgb(0, 0, 0)"));
+        assert!(is_opaque_solid_color("rgba(0, 0, 0, 1)"));
+        assert!(is_opaque_solid_color("black"));
+        assert!(!is_opaque_solid_color("#00000080"));
+        assert!(!is_opaque_solid_color("#0008"));
+        assert!(!is_opaque_solid_color("rgba(0, 0, 0, 0.5)"));
+        assert!(!is_opaque_solid_color("rgb(0 0 0 / 50%)"));
+        assert!(!is_opaque_solid_color("transparent"));
+    }
 }

@@ -314,6 +314,84 @@ pub struct CanvasStroke {
     pub attrs: Arc<CanvasStrokeAttrs>,
 }
 
+/// Compensate for Canvas 2D `Path2D` glyph fills lacking CoreText/FreeType stem
+/// darkening on thin sub-pixel serif/CJK strokes (e.g. Songti/SimSun 0.30 pt
+/// horizontal bars). Full darkening applies up to 48 device px per em (~12 pt at
+/// 150% @2x Retina) and tapers linearly to 0 by 96 device px per em.
+const GLYPH_STEM_DARKEN_MAX_DEVICE_PX: f64 = 0.28;
+const GLYPH_STEM_DARKEN_TAPER_START_EM_PX: f64 = 48.0;
+const GLYPH_STEM_DARKEN_TAPER_END_EM_PX: f64 = 96.0;
+
+pub(crate) fn is_opaque_solid_color(color: &str) -> bool {
+    let trimmed = color.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("transparent") {
+        return false;
+    }
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        return match hex.len() {
+            3 | 6 => true,
+            4 => hex
+                .as_bytes()
+                .last()
+                .is_some_and(|b| b.eq_ignore_ascii_case(&b'f')),
+            8 => hex
+                .get(6..8)
+                .is_some_and(|alpha| alpha.eq_ignore_ascii_case("ff")),
+            _ => false,
+        };
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(inner) = lower
+        .strip_prefix("rgba(")
+        .or_else(|| lower.strip_prefix("hsla("))
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        return inner
+            .rsplit(',')
+            .next()
+            .and_then(|alpha| alpha.trim().parse::<f64>().ok())
+            .is_some_and(|alpha| alpha >= 0.999);
+    }
+    if lower.starts_with("rgb(") || lower.starts_with("hsl(") {
+        if let Some((_, alpha_part)) = lower.split_once('/') {
+            let alpha_str = alpha_part.trim().trim_end_matches(')').trim();
+            if let Some(pct) = alpha_str.strip_suffix('%') {
+                return pct.trim().parse::<f64>().is_ok_and(|value| value >= 99.9);
+            }
+            return alpha_str.parse::<f64>().is_ok_and(|value| value >= 0.999);
+        }
+        return true;
+    }
+    true
+}
+
+pub(crate) fn compute_glyph_stem_darken_upm_width(ts: sk::Transform, upem: f32) -> Option<f64> {
+    let upem = f64::from(upem);
+    if !(upem.is_finite() && upem > 0.0) {
+        return None;
+    }
+    let det = f64::from(ts.sx) * f64::from(ts.sy) - f64::from(ts.kx) * f64::from(ts.ky);
+    if !(det.is_finite() && det != 0.0) {
+        return None;
+    }
+    let scale = det.abs().sqrt();
+    if !(scale.is_finite() && scale > 0.0) {
+        return None;
+    }
+    let em_px = scale * upem;
+    let darken_device_px = if em_px <= GLYPH_STEM_DARKEN_TAPER_START_EM_PX {
+        GLYPH_STEM_DARKEN_MAX_DEVICE_PX
+    } else if em_px >= GLYPH_STEM_DARKEN_TAPER_END_EM_PX {
+        return None;
+    } else {
+        let progress = (em_px - GLYPH_STEM_DARKEN_TAPER_START_EM_PX)
+            / (GLYPH_STEM_DARKEN_TAPER_END_EM_PX - GLYPH_STEM_DARKEN_TAPER_START_EM_PX);
+        GLYPH_STEM_DARKEN_MAX_DEVICE_PX * (1.0 - progress)
+    };
+    let width_upm = darken_device_px / scale;
+    (width_upm.is_finite() && width_upm > 0.0).then_some(width_upm)
+}
+
 impl CanvasGroupElem {
     #[cfg(not(feature = "rasterize_glyph"))]
     fn realize_solid_text_run(
@@ -330,10 +408,21 @@ impl CanvasGroupElem {
         if let Some(fill) = style.fill {
             canvas.set_fill_style_str(fill);
         }
+        let stem_darken_color = if style.stroke.is_none() {
+            style.fill.filter(|color| is_opaque_solid_color(color))
+        } else {
+            None
+        };
         if let Some((stroke_color, stroke_attrs)) = style.stroke {
             canvas.set_stroke_style_str(stroke_color);
             stroke_attrs.apply(canvas);
+        } else if let Some(darken_color) = stem_darken_color {
+            canvas.set_stroke_style_str(darken_color);
+            canvas.set_line_join("round");
+            canvas.set_line_cap("round");
         }
+        let mut active_darken_upem: Option<f32> = None;
+        let mut active_darken_enabled = false;
         for (pos, sub_elem) in &self.inner {
             let sub_ts = ts.pre_translate(pos.x.0, pos.y.0);
             if !ctx.render_window_intersects(sub_elem, sub_ts) {
@@ -356,6 +445,21 @@ impl CanvasGroupElem {
             }
             if style.stroke.is_some() {
                 canvas.stroke_with_path(path);
+            } else if stem_darken_color.is_some() {
+                if active_darken_upem != Some(glyph.upem.0) {
+                    active_darken_upem = Some(glyph.upem.0);
+                    if let Some(width_upm) =
+                        compute_glyph_stem_darken_upm_width(sub_ts, glyph.upem.0)
+                    {
+                        canvas.set_line_width(width_upm);
+                        active_darken_enabled = true;
+                    } else {
+                        active_darken_enabled = false;
+                    }
+                }
+                if active_darken_enabled {
+                    canvas.stroke_with_path(path);
+                }
             }
         }
 
@@ -1143,6 +1247,21 @@ impl CanvasGlyphElem {
                 } else if set_transform(canvas, ts) {
                     fill.set_fill_style(canvas, ts);
                     canvas.fill_with_path_2d(path);
+                    if self.stroke.is_none() {
+                        if let Some(solid) =
+                            fill.as_solid_str().filter(|c| is_opaque_solid_color(c))
+                        {
+                            if let Some(width_upm) =
+                                compute_glyph_stem_darken_upm_width(ts, self.upem.0)
+                            {
+                                canvas.set_stroke_style_str(solid);
+                                canvas.set_line_width(width_upm);
+                                canvas.set_line_join("round");
+                                canvas.set_line_cap("round");
+                                canvas.stroke_with_path(path);
+                            }
+                        }
+                    }
                 }
             }
         }
